@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  Integrating Shopee and TikTok Shop with a centralized ERP platform.
+  Integrating Shopee and TikTok Shop workflows with a centralized ERP platform.
 </p>
 
 <p align="center">
@@ -20,347 +20,336 @@
 
 ## Overview
 
-**Multi-Channel E-Commerce Integration Platform** is an ERP-based solution designed to centralize e-commerce operations across multiple online marketplaces.
+**Multi-Channel E-Commerce Integration Platform** is a college thesis project that extends Odoo 17 with a modular workflow for managing orders, product mappings, inventory synchronization, and reporting across multiple sales channels.
 
-The system integrates Shopee and TikTok Shop with Odoo 17 through an external integration middleware, allowing incoming orders and platform data to be processed through a unified business workflow.
+The integration layer is implemented as a separate FastAPI middleware and Odoo WebSocket Connector. The repository currently includes **Shopee and TikTok Shop mock services** for demonstrating the integration flow; the default channel configurations point to these local mock APIs. This project should therefore be understood as an integration prototype/simulation, not as a verified production connection to the live Shopee or TikTok Shop APIs.
 
-Instead of managing each marketplace independently, businesses can use a centralized system to manage products, map external SKUs, process orders, monitor inventory, and analyze sales performance.
-
-The project focuses on building a modular integration architecture that separates marketplace communication, data transformation, and ERP business logic.
+The architecture separates marketplace-facing HTTP communication and payload normalization from Odoo's ERP business logic.
 
 ## Key Features
 
-### 1. Multi-Channel Integration
-- Integration architecture for Shopee and TikTok Shop.
-- Platform-specific adapters for handling different API payload structures.
-- Webhook-based event ingestion.
-- Standardized order payloads across marketplaces.
-- Centralized channel configuration and synchronization monitoring.
-
-### 2. Product & SKU Management
-- Centralized internal product management.
-- External SKU mapping for individual sales channels.
-- Product identification and mapping resolution.
-- Inventory synchronization workflows.
-- Stock monitoring and adjustment management.
-
-### 3. Order Management
-- Centralized order processing from multiple channels.
-- Raw order payload storage.
-- Order parsing and normalization.
-- Automated SKU mapping resolution.
-- Order lifecycle management.
-- Duplicate order protection and error tracking.
-
-### 4. Inventory Management
-- Centralized stock tracking.
-- Stock reservation and deduction workflows.
-- Inventory movement history.
-- Manual stock adjustment.
-- Low-stock monitoring.
-- Overselling prevention.
-
-### 5. Analytics & Reporting
-- Multi-channel sales analytics.
-- Revenue analysis by sales channel.
-- Product sales performance.
-- Order statistics and trends.
-- Inventory monitoring.
-- Data synchronization status monitoring.
-
-### 6. Integration Monitoring
-- Integration event tracking.
-- Synchronization logs.
-- Error handling and visibility.
-- Middleware health checks.
+### Multi-channel order ingestion
+- HTTP webhook endpoints for channel events.
+- Configurable field mappings to normalize different marketplace payload formats.
+- HMAC-SHA256 webhook signature verification, configurable through environment variables.
 - Raw and normalized event inspection.
+- PostgreSQL-backed integration event records with delivery status and error information.
+- Internal WebSocket delivery from middleware to the Odoo connector.
+- ACK/NACK handling and pending-event draining when the connector reconnects.
+
+### Product and channel mapping
+- Map an external marketplace SKU to an Odoo product for a specific channel.
+- Enforce unique external SKU mappings per channel.
+- Calculate a channel sync quantity from forecasted availability minus a configurable buffer.
+
+### Order processing in Odoo
+- Store incoming marketplace data as raw orders.
+- Parse normalized order data and validate required fields.
+- Resolve order lines through channel-specific product mappings.
+- Create or update Odoo Sales Orders.
+- Check available-to-sync quantity when strict stock checking is enabled.
+- Track processing state, errors, and synchronization logs.
+- Reconcile marketplace order/payment statuses with the related Sales Order where supported.
+
+### Outbound inventory synchronization
+- Queue stock quantity changes in Odoo.
+- Let the connector claim pending stock-sync records through XML-RPC.
+- Send inventory updates to the middleware over HTTP.
+- Let middleware dispatch configured PUT/POST requests to the channel inventory endpoint.
+- Record successful and failed queue attempts in Odoo.
+
+### Dashboard and reporting
+- Odoo backend dashboard for multi-channel operational metrics.
+- Reporting views for sales, channel performance, products, inventory, and synchronization status.
+- QWeb report templates and frontend assets.
 
 ## System Architecture
 
-The system is divided into two main layers:
+The application is split into three logical parts:
 
-- **Odoo ERP Layer:** Handles business logic, operational data, inventory, order processing, and reporting.
-- **Integration Services Layer:** Handles marketplace communication, webhook ingestion, data normalization, event persistence, and forwarding data to Odoo.
+1. **Marketplace simulators** generate sample Shopee and TikTok Shop events and expose mock order/inventory endpoints.
+2. **Integration services** verify incoming webhooks, persist and normalize events, and communicate with the Odoo connector.
+3. **Odoo 17** owns channel configuration, product mappings, raw orders, Sales Orders, stock-sync queues, logs, dashboard, and reports.
 
-### Architecture Diagram
+### Architecture diagram
 
-```mermaid
+~~~mermaid
 flowchart TB
-    subgraph MARKETPLACES["E-Commerce Platforms"]
-        SH["Shopee"]
-        TT["TikTok Shop"]
+    subgraph SIM["Marketplace simulators in this repository"]
+        SH["Mock Shopee API"]
+        TT["Mock TikTok Shop API"]
     end
 
-    subgraph INTEGRATION["Integration Services"]
-        MS["Shopee Adapter"]
-        MT["TikTok Adapter"]
-        MW["FastAPI Middleware"]
-        ES[("Integration PostgreSQL")]
-        WS["Odoo WebSocket Connector"]
+    subgraph INT["Integration services"]
+        MW["FastAPI Middleware<br/>Webhook + HMAC verification"]
+        RAW["Raw event JSONL store"]
+        NORM["Config-driven payload normalizer"]
+        DB[("Integration PostgreSQL<br/>integration_events")]
+        WS["Internal WebSocket<br/>/ws/odoo"]
+        CON["Odoo WS Connector<br/>Event consumer + pending drain"]
+        POLL["Outbound stock poller"]
     end
 
     subgraph ERP["Odoo 17 ERP"]
-        PI["Platform Integration"]
-        CORE["Core Management"]
-        PRODUCT["Product & Inventory"]
-        ORDER["Sales Order Management"]
-        REPORT["Analytics & Reporting"]
+        CH["mc.channel"]
+        RO["mc.raw.order"]
+        MAP["mc.product.mapping"]
+        SO["sale.order"]
+        QUEUE["mc.stock.sync.queue"]
+        LOG["mc.sync.log"]
+        UI["Dashboard and Reports"]
     end
 
-    SH -->|"HTTP Webhook / REST"| MS
-    TT -->|"HTTP Webhook / REST"| MT
+    SH -->|"Signed HTTP webhook"| MW
+    TT -->|"Signed HTTP webhook"| MW
+    MW --> RAW
+    MW --> NORM
+    NORM --> DB
+    NORM --> WS
+    WS <-->|"Normalized events / ACK / NACK"| CON
+    CON -->|"XML-RPC: ingest_normalized_order"| CH
+    CH --> RO
+    RO --> MAP
+    RO --> SO
+    CH --> LOG
+    SO --> UI
+    MAP --> QUEUE
+    QUEUE -->|"XML-RPC polling / claim"| POLL
+    POLL -->|"HTTP POST inventory payload"| MW
+    MW -->|"Configured HTTP PUT/POST"| SH
+    MW -->|"Configured HTTP PUT/POST"| TT
+~~~
 
-    MS --> MW
-    MT --> MW
+The diagram shows the implemented logical paths. The marketplace endpoints in the default configuration are the repository's mock services.
 
-    MW --> ES
-    MW -->|"Internal WebSocket"| WS
-    WS -->|"XML-RPC"| PI
+### Incoming order workflow
 
-    PI --> CORE
-    CORE --> PRODUCT
-    CORE --> ORDER
-    PRODUCT --> ORDER
-    ORDER --> REPORT
-```
+1. A mock marketplace sends a signed HTTP webhook to the middleware endpoint for its channel.
+2. Middleware verifies the HMAC signature when webhook verification is enabled.
+3. The raw event is appended to the raw-event JSONL store.
+4. The normalizer uses the channel's configured field paths to produce a common order payload.
+5. The normalized event is appended to the normalized-event JSONL store and queued in the integration PostgreSQL database.
+6. Middleware broadcasts the normalized event to connected Odoo connectors over WebSocket.
+7. The connector calls Odoo's XML-RPC method, **mc.channel.ingest_normalized_order**.
+8. Odoo creates or updates the channel's raw order, parses it, checks product mappings, processes eligible orders into Sales Orders, and reconciles channel statuses.
+9. The connector returns ACK or NACK. Middleware updates the event delivery status; pending events can also be drained over HTTP after a connector reconnects.
 
-### Data Processing Workflow
+### Outbound inventory workflow
 
-1. Shopee or TikTok Shop sends order events to the integration middleware.
-2. Platform adapters receive and interpret platform-specific payloads.
-3. Middleware normalizes incoming data into a standardized order structure.
-4. Integration events are persisted in a dedicated PostgreSQL database.
-5. The internal connector forwards normalized events to Odoo.
-6. Odoo stores incoming data as raw orders.
-7. External SKUs are resolved against internal product mappings.
-8. Valid orders enter the centralized order processing workflow.
-9. Inventory and reporting modules consume the processed business data.
+1. Odoo's product mapping logic calculates the quantity to publish for each active channel mapping.
+2. Changed quantities are added to **mc.stock.sync.queue**.
+3. The connector polls Odoo for pending stock-sync records through XML-RPC.
+4. The connector posts the platform, external SKU, and quantity to middleware's **/api/outbound/inventory** endpoint.
+5. Middleware reads the channel's configured inventory endpoint and sends the configured HTTP PUT or POST request.
+6. The connector marks the queue record done after middleware accepts the dispatch, or records a failure for retry.
+
+**Important:** the connector-to-middleware request and middleware-to-marketplace response are separate steps. A queue item marked done means the middleware successfully dispatched the configured request and received a successful HTTP response; it is not a general guarantee of marketplace-side business reconciliation.
+
+## Odoo Module Dependencies
+
+The arrows below mean **“depends on”**, following the Odoo manifests.
+
+~~~mermaid
+flowchart TD
+    CORE["mc_core"]
+    PRODUCT["mc_product_inventory"]
+    SALE["mc_sale_order"]
+    PLATFORM["mc_platform_integration"]
+    DASH["mc_dashboard"]
+    REPORT["mc_reporting"]
+
+    PRODUCT --> CORE
+    SALE --> PRODUCT
+    PLATFORM --> SALE
+    DASH --> SALE
+    DASH --> PRODUCT
+    REPORT --> PLATFORM
+    REPORT --> SALE
+    REPORT --> PRODUCT
+~~~
+
+| Module | Responsibility | Main dependencies |
+|---|---|---|
+| **mc_core** | Shared channel configuration, integration service configuration, security, menus, and synchronization logs | Odoo base, mail |
+| **mc_product_inventory** | Channel-specific product/SKU mapping and stock synchronization queue | mc_core, stock |
+| **mc_sale_order** | Raw marketplace orders and their processing into Odoo Sales Orders | mc_product_inventory, sale_stock |
+| **mc_platform_integration** | Middleware integration entry point, channel lifecycle integration, and scheduled order processing/reconciliation | mc_sale_order |
+| **mc_dashboard** | Multi-channel operational dashboard | mc_sale_order, mc_product_inventory, board, web |
+| **mc_reporting** | Multi-channel reporting and report exports | mc_sale_order, mc_product_inventory, mc_platform_integration, web |
+| **multichannel_sync** | Legacy module retained during the migration to the modular addons | Legacy module |
 
 ## Technology Stack
 
-| Technology | Purpose |
+| Technology | Role |
 |---|---|
-| Python | Backend development |
-| Odoo 17 | ERP framework and business management |
-| FastAPI | Integration middleware |
-| PostgreSQL | ERP and integration data storage |
-| Docker Compose | Integration service orchestration |
-| WebSocket | Internal middleware-to-connector communication |
-| XML-RPC | Odoo integration |
-| JavaScript | Odoo frontend components |
-| SCSS | Frontend styling |
-| XML / QWeb | Odoo views and templates |
+| Python | Backend and integration service implementation |
+| Odoo 17 | ERP framework and business workflows |
+| FastAPI | HTTP middleware and connector service endpoints |
+| PostgreSQL | Odoo database and separate integration-event database |
+| Docker Compose | Local integration-service orchestration |
+| WebSocket | Internal middleware-to-connector event delivery |
+| XML-RPC | Connector-to-Odoo model calls |
+| HTTP / REST | Webhooks and middleware-to-channel inventory requests |
+| JavaScript / OWL assets | Odoo backend dashboard and reporting UI |
+| XML / QWeb / SCSS | Odoo views, report templates, and styling |
 
 ## Project Structure
 
-```text
+~~~text
 Multi-channel-Odoo-College-Thesis/
-│
 ├── my_addons/
 │   ├── mc_core/
-│   │   ├── models/
-│   │   ├── views/
-│   │   ├── security/
-│   │   └── data/
-│   │
 │   ├── mc_platform_integration/
-│   │   ├── models/
-│   │   ├── views/
-│   │   └── data/
-│   │
 │   ├── mc_product_inventory/
-│   │   ├── models/
-│   │   ├── views/
-│   │   ├── security/
-│   │   └── data/
-│   │
 │   ├── mc_sale_order/
-│   │   ├── models/
-│   │   ├── views/
-│   │   └── security/
-│   │
 │   ├── mc_dashboard/
-│   │   ├── models/
-│   │   ├── static/
-│   │   └── views/
-│   │
 │   ├── mc_reporting/
-│   │   ├── controllers/
-│   │   ├── models/
-│   │   ├── reports/
-│   │   └── static/
-│   │
-│   └── multichannel_sync/
-│       └── Legacy module
-│
+│   └── multichannel_sync/       # Legacy module
 ├── integration_services/
 │   ├── middleware/
 │   │   └── app/
-│   │       ├── adapters/
-│   │       │   ├── shopee_adapter.py
-│   │       │   └── tiktok_adapter.py
+│   │       ├── data/
 │   │       ├── main.py
 │   │       ├── normalizer.py
 │   │       ├── resolver.py
-│   │       └── event_store.py
-│   │
+│   │       ├── event_store.py
+│   │       └── raw_store.py
 │   ├── mock_shopee_api/
 │   ├── mock_tiktok_api/
 │   ├── odoo_ws_connector/
+│   │   ├── main.py
+│   │   └── odoo_client.py
 │   └── docker-compose.yml
-│
 ├── docs/
-├── odoo/
-├── addons/
+├── odoo/                        # Odoo source tree
+├── addons/                      # Odoo addons
 ├── conf/
 ├── requirements.txt
 └── README.md
-```
-
-## Odoo Custom Modules
-
-| Module | Responsibility |
-|---|---|
-| `mc_core` | Core channel configuration, integration services, and synchronization logs |
-| `mc_platform_integration` | Integration between Odoo and external middleware |
-| `mc_product_inventory` | Product mapping and inventory management |
-| `mc_sale_order` | Centralized multi-channel order management |
-| `mc_dashboard` | Operational dashboard |
-| `mc_reporting` | Sales analytics and reporting |
-| `multichannel_sync` | Legacy module retained during module migration |
+~~~
 
 ## Integration Services
 
-The external integration layer consists of four main services:
+| Service | Default port | Responsibility |
+|---|---:|---|
+| Mock Shopee API | 8011 | Simulates Shopee order events and inventory endpoints |
+| Mock TikTok Shop API | 8012 | Simulates TikTok Shop order events and inventory endpoints |
+| FastAPI Middleware | 8020 | Webhook ingestion, signature verification, normalization, event persistence, channel configuration, outbound inventory dispatch |
+| Odoo WS Connector | 8030 | WebSocket event consumer, pending-event drain, XML-RPC calls to Odoo, outbound stock polling |
 
-| Service | Responsibility |
-|---|---|
-| Shopee Mock API | Simulates Shopee marketplace events |
-| TikTok Mock API | Simulates TikTok Shop marketplace events |
-| Middleware | Receives, normalizes, and persists integration events |
-| Odoo WS Connector | Forwards normalized events to Odoo through XML-RPC |
-
-The middleware also supports a dry-run mode, allowing integration workflows to be demonstrated without writing data into Odoo.
+The integration event database runs as a separate PostgreSQL container and is exposed on host port **5433** by the Compose file. Odoo continues to use its own configured PostgreSQL database.
 
 ## Installation & Setup
 
 ### Prerequisites
 
-- Python 3.11+
-- PostgreSQL
-- Docker Desktop
-- Docker Compose
-- Odoo 17 source code
+- Windows with PowerShell (or another supported shell)
+- Docker Desktop with Docker Compose
+- Python 3.11+ for the Python services
+- Odoo 17 source code and a configured Odoo PostgreSQL database for full integration
 
-### 1. Clone the Repository
+### 1. Clone the repository
 
-```bash
+~~~powershell
 git clone https://github.com/Soranikki/Multi-channel-Odoo-College-Thesis.git
-
 cd Multi-channel-Odoo-College-Thesis
-```
+~~~
 
-### 2. Configure Integration Services
+### 2. Configure integration services
 
-```powershell
-cd integration_services
-Copy-Item .env.example .env
-```
+The Compose file supplies development defaults, so a local **.env** file is optional. To override them, create **integration_services/.env** and set the values for your environment.
 
-Configure the environment variables in `.env` according to your local environment.
+Example:
 
-Example configuration:
-
-```env
+~~~env
+DRY_RUN=true
 ODOO_URL=http://host.docker.internal:8069
 ODOO_DB=Multi-Channel
-ODOO_USERNAME=your_username
-ODOO_PASSWORD=your_password
+ODOO_USERNAME=admin
+ODOO_PASSWORD=your_odoo_password
+WEBHOOK_SECRET=replace-with-a-local-development-secret
+~~~
 
-DRY_RUN=true
-```
+Keep **DRY_RUN=true** while testing middleware and the connector without writing orders into Odoo. Set **DRY_RUN=false** only after Odoo is running, the custom modules are installed, channel integration is enabled, and the connector credentials are correct.
 
-Use `DRY_RUN=true` to test middleware without writing data into Odoo.
+Do not commit real credentials or production secrets.
 
-Set `DRY_RUN=false` when Odoo is running and the connector credentials have been configured.
+### 3. Start integration services
 
-### 3. Start Integration Services
-
-```powershell
+~~~powershell
+cd integration_services
 docker compose up --build
-```
+~~~
 
 ### 4. Configure Odoo
 
-Configure Odoo to load the custom addons directory:
+Configure Odoo to include the repository's custom addons directory in its addons path. For example, if Odoo is launched from the repository root:
 
-```ini
+~~~ini
 [options]
 addons_path = addons,my_addons
-```
+~~~
 
-Make sure PostgreSQL and Odoo are configured and running.
+Adjust the paths to match the location of your Odoo configuration and source tree. Start Odoo, update the Apps list, and install the custom modules in dependency order (or let Odoo resolve their declared dependencies).
 
-Install the custom modules through the Odoo Apps interface, following their dependencies.
+For live connector ingestion in the local simulation, make sure the relevant Odoo channel records exist and **Realtime Integration Enabled** is enabled.
 
-### 5. Verify Integration Services
+### 5. Verify the services
 
-Check the health endpoints:
-
-```powershell
+~~~powershell
 curl.exe http://localhost:8011/health
 curl.exe http://localhost:8012/health
 curl.exe http://localhost:8020/health
 curl.exe http://localhost:8030/health
-```
+~~~
 
 ## Testing & Demo
 
-The repository includes mock marketplace APIs to demonstrate the integration workflow without requiring live marketplace credentials.
+The mock services allow the event flow to be demonstrated without marketplace credentials.
 
-Inspect incoming raw events:
+Inspect events received by middleware:
 
-```powershell
-curl.exe http://localhost:8020/raw-events
-```
+~~~powershell
+curl.exe "http://localhost:8020/raw-events"
+curl.exe "http://localhost:8020/normalized-events"
+~~~
 
-Inspect normalized events:
+Inspect integration events and pending deliveries:
 
-```powershell
-curl.exe http://localhost:8020/normalized-events
-```
+~~~powershell
+curl.exe "http://localhost:8020/api/events"
+curl.exe "http://localhost:8020/api/events/pending"
+~~~
 
-Inspect pending events:
+Trigger order backfill from the configured mock endpoints:
 
-```powershell
-curl.exe http://localhost:8020/api/events/pending
-```
-
-Trigger mock order backfill:
-
-```powershell
+~~~powershell
 curl.exe -X POST "http://localhost:8020/api/backfill/shopee?limit=10"
 curl.exe -X POST "http://localhost:8020/api/backfill/tiktok?limit=10"
-```
+~~~
+
+The middleware API also exposes interactive API documentation at **http://localhost:8020/docs** when the service is running.
+
+## Current Scope & Limitations
+
+- Shopee and TikTok Shop are represented by local mock APIs in the default Docker Compose setup. Live marketplace API credentials, authorization flows, and production endpoint compatibility are not established by this repository's default configuration.
+- The integration middleware and Odoo connector are designed as separate services; actual Odoo writes require a reachable Odoo instance, installed custom modules, valid credentials, and **DRY_RUN=false**.
+- The README describes the implemented integration workflow and local simulation. It does not claim production-grade marketplace certification or guaranteed delivery semantics.
 
 ## Future Improvements
 
-- Integrate additional e-commerce marketplaces.
-- Improve real-time inventory synchronization.
-- Expand automated reconciliation and retry mechanisms.
-- Enhance analytics and business intelligence capabilities.
-- Improve integration observability and monitoring.
-- Add more comprehensive automated integration tests.
+- Implement and validate live marketplace API adapters and authorization flows.
+- Expand automated tests for webhook verification, duplicate/replayed events, connector reconnection, and outbound inventory failures.
+- Strengthen event retry, delivery observability, and operational monitoring.
+- Add broader reconciliation and integration scenarios.
+- Extend support to additional marketplaces.
 
 ## Project Information
 
-**Project:** Multi-Channel E-Commerce Integration Platform
-
-**Framework:** Odoo 17
-
-**Project Type:** College Graduation Thesis
-
-**Repository:** [GitHub - Multi-channel-Odoo-College-Thesis](https://github.com/Soranikki/Multi-channel-Odoo-College-Thesis)
+- **Project:** Multi-Channel E-Commerce Integration Platform
+- **Framework:** Odoo 17
+- **Project type:** College Graduation Thesis
+- **Repository:** [GitHub - Multi-channel-Odoo-College-Thesis](https://github.com/Soranikki/Multi-channel-Odoo-College-Thesis)
 
 ---
 

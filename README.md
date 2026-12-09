@@ -307,27 +307,6 @@ curl.exe http://localhost:8030/health
 
 The mock services allow the event flow to be demonstrated without marketplace credentials.
 
-Inspect events received by middleware:
-
-~~~powershell
-curl.exe "http://localhost:8020/raw-events"
-curl.exe "http://localhost:8020/normalized-events"
-~~~
-
-Inspect integration events and pending deliveries:
-
-~~~powershell
-curl.exe "http://localhost:8020/api/events"
-curl.exe "http://localhost:8020/api/events/pending"
-~~~
-
-Trigger order backfill from the configured mock endpoints:
-
-~~~powershell
-curl.exe -X POST "http://localhost:8020/api/backfill/shopee?limit=10"
-curl.exe -X POST "http://localhost:8020/api/backfill/tiktok?limit=10"
-~~~
-
 The middleware API also exposes interactive API documentation at **http://localhost:8020/docs** when the service is running.
 
 ## Current Scope & Limitations
